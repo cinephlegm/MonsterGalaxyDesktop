@@ -1,0 +1,15 @@
+using Xunit;
+using MonsterGalaxy.Core;
+using MonsterGalaxy.Infrastructure;
+using System.IO.Compression;
+namespace MonsterGalaxy.Integration.Tests;
+public sealed class BackupTests:IDisposable
+{
+ private readonly string root=Path.Combine(Path.GetTempPath(),"MonsterGalaxyTests",Guid.NewGuid().ToString("N"));
+ [Fact] public async Task BackupRestoreRetainsSnapshotAndExcludesProfile() { var p=new AppPaths(root); using var store=new CollectionStore(p); await store.InitializeAsync(); await store.SaveAsync(new MogaEntry{Name="Before",Owned=true}); await File.WriteAllTextAsync(Path.Combine(p.Profile,"fake-cookie"),"SENSITIVE-MARKER"); var settings=new AppSettings{Mute=true}; await new SettingsStore(p).SaveAsync(settings); var service=new BackupService(p,store); var file=await service.CreateAsync(settings); using(var z=ZipFile.OpenRead(file)) Assert.Equal(new[]{"database.db","manifest.json","settings.json"},z.Entries.Select(e=>e.FullName).Order()); await store.SaveAsync(new MogaEntry{Name="After"}); using var validated=await service.ValidateAsync(file); await service.RestoreAsync(validated); Assert.Equal("Before",Assert.Single(await store.ReadAsync()).Name); Assert.True((await new SettingsStore(p).LoadAsync()).Mute); Assert.True(File.Exists(p.Database+".rollback")); Assert.Equal("SENSITIVE-MARKER",await File.ReadAllTextAsync(Path.Combine(p.Profile,"fake-cookie"))); }
+ [Theory] [InlineData("../outside.txt")] [InlineData("C:/outside.txt")] [InlineData("BrowserProfile/cookies")]
+ public async Task RejectsBackupTraversal(string name) { var p=new AppPaths(root); using var store=new CollectionStore(p); await store.InitializeAsync(); var file=Path.Combine(root,"evil.zip"); using(var z=ZipFile.Open(file,ZipArchiveMode.Create)) { using(var w=new StreamWriter(z.CreateEntry(name).Open())) w.Write("no"); z.CreateEntry("manifest.json"); z.CreateEntry("settings.json"); } await Assert.ThrowsAsync<InvalidDataException>(()=>new BackupService(p,store).ValidateAsync(file)); Assert.False(File.Exists(Path.Combine(root,"outside.txt"))); }
+ [Fact] public async Task RejectsTamperedBackup() { var p=new AppPaths(root); using var store=new CollectionStore(p); await store.InitializeAsync(); var b=new BackupService(p,store); var file=await b.CreateAsync(new()); using(var z=ZipFile.Open(file,ZipArchiveMode.Update)) { z.GetEntry("settings.json")!.Delete(); using var w=new StreamWriter(z.CreateEntry("settings.json").Open()); w.Write("{}"); } await Assert.ThrowsAsync<InvalidDataException>(()=>b.ValidateAsync(file)); }
+ [Fact] public async Task PlaytimeCanBeDisabledAndSurvivesRestart() { var p=new AppPaths(root); using var store=new CollectionStore(p); await store.InitializeAsync(); var time=new PlaytimeService(p); time.Checkpoint(true,false); using(var c=CollectionStore.Open(p.Database)) { using var q=c.CreateCommand(); q.CommandText="SELECT count(*) FROM PlaySession"; Assert.Equal(0L,q.ExecuteScalar()); } time.Checkpoint(true,true,true); Assert.Contains("Application-open time",new PlaytimeService(p).Summary()); }
+ public void Dispose() { if(Directory.Exists(root)) Directory.Delete(root,true); }
+}

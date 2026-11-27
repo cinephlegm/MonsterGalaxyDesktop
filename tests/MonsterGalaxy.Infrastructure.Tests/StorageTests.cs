@@ -1,0 +1,17 @@
+using Xunit;
+using MonsterGalaxy.Core;
+using MonsterGalaxy.Infrastructure;
+using Microsoft.Data.Sqlite;
+namespace MonsterGalaxy.Infrastructure.Tests;
+public sealed class StorageTests:IDisposable
+{
+ private readonly string root=Path.Combine(Path.GetTempPath(),"MonsterGalaxyTests",Guid.NewGuid().ToString("N"));
+ private AppPaths Paths=>new(root);
+ [Fact] public async Task SettingsPersistAndRepairCorruption() { var p=Paths; var store=new SettingsStore(p); await store.SaveAsync(new AppSettings{Zoom=1.4,Mute=true}); var s=await store.LoadAsync(); Assert.Equal(1.4,s.Zoom); Assert.True(s.Mute); await File.WriteAllTextAsync(p.Settings,"{invalid"); Assert.Equal(1,(await store.LoadAsync()).Zoom); Assert.True(store.Recovered); Assert.Equal("{invalid",await File.ReadAllTextAsync(p.Settings)); }
+ [Fact] public async Task MigrationIsIdempotentAndUniqueNamesEnforced() { using var store=new CollectionStore(Paths); await store.InitializeAsync(); await store.InitializeAsync(); var e=new MogaEntry{Name="Manual test"}; await store.SaveAsync(e); await Assert.ThrowsAsync<SqliteException>(()=>store.SaveAsync(e with{Id=Guid.NewGuid()})); Assert.Single(await store.ReadAsync()); using var c=CollectionStore.Open(Paths.Database); using var q=c.CreateCommand(); q.CommandText="PRAGMA user_version"; Assert.Equal(1L,q.ExecuteScalar()); }
+ [Fact] public async Task ImportRollsBackOnConflict() { using var store=new CollectionStore(Paths); await store.InitializeAsync(); await store.SaveAsync(new MogaEntry{Name="Preserved"}); var duplicate=new MogaEntry{Name="Duplicate"}; await Assert.ThrowsAsync<SqliteException>(()=>store.ImportAsync(new(1,[duplicate,duplicate with{Id=Guid.NewGuid()}],[]))); Assert.Equal("Preserved",Assert.Single(await store.ReadAsync()).Name); }
+ [Fact] public async Task ExportImportRoundTripIncludesGoalsAndQuotes() { var p=Paths; using var store=new CollectionStore(p); await store.InitializeAsync(); await store.SaveAsync(new MogaEntry{Name="A, \"B\"",Notes="=HYPERLINK(1)",Owned=true,Level=80,Source="Manual test provenance"}); await store.SaveGoalAsync(new(Guid.NewGuid(),"Record goals","Daily",false,DateTimeOffset.UtcNow)); var json=Path.Combine(root,"export.json"); await store.ExportJsonAsync(json); var archive=await CollectionStore.ValidateImportAsync(json); await store.ImportAsync(archive); Assert.True(Assert.Single(await store.ReadAsync()).Owned); Assert.Single(await store.GoalsAsync()); var csv=Path.Combine(root,"export.csv"); await store.ExportCsvAsync(csv); Assert.Contains("'=HYPERLINK",await File.ReadAllTextAsync(csv)); Assert.Contains("\"\"B\"\"",await File.ReadAllTextAsync(csv)); }
+ [Fact] public async Task NewerSchemaIsRejectedWithoutModification() { var p=Paths; using(var c=CollectionStore.Open(p.Database)) { using var q=c.CreateCommand(); q.CommandText="PRAGMA user_version=99"; q.ExecuteNonQuery(); } using var store=new CollectionStore(p); await Assert.ThrowsAsync<InvalidDataException>(()=>store.InitializeAsync()); }
+ [Fact] public async Task CancellationDoesNotWriteData() { using var store=new CollectionStore(Paths); await store.InitializeAsync(); using var cts=new CancellationTokenSource(); cts.Cancel(); await Assert.ThrowsAnyAsync<OperationCanceledException>(()=>store.SaveAsync(new MogaEntry{Name="Cancelled"},cts.Token)); Assert.Empty(await store.ReadAsync()); }
+ public void Dispose() { if(Directory.Exists(root)) Directory.Delete(root,true); }
+}
